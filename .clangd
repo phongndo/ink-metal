@@ -1,0 +1,10 @@
+CompileFlags:
+  Add: [-std=c++20, -Isrc, -isystemthird_party/metal-cpp, -Wall, -Wextra]
+---
+# Metal is close enough to C++ for clangd to index and format; the real check is `make lint-metal`.
+If:
+  PathMatch: .*\.metal
+CompileFlags:
+  Add: [-xc++, -std=c++17]
+Diagnostics:
+  Suppress: '*'

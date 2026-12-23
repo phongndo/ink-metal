@@ -1,0 +1,10 @@
+# performance-enum-size: the enums hold constants that are shared with the shaders; none is ever stored.
+# clang-analyzer-core.CallAndMessage: its only findings are inside metal-cpp's SharedPtr, which checks for null.
+Checks: >
+  bugprone-*, clang-analyzer-*, performance-*, modernize-use-nullptr, modernize-use-override,
+  misc-unused-*, readability-container-size-empty,
+  -bugprone-easily-swappable-parameters, -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result, -performance-enum-size,
+  -clang-analyzer-core.CallAndMessage
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(src|tests|bench)/.*'

@@ -1,0 +1,28 @@
+[project]
+name = "ink-metal-tools"
+version = "0.1.0"
+description = "Conversion, reference and benchmark tools for ink-metal"
+requires-python = ">=3.13"
+dependencies = ["numpy>=2.3"]
+
+[dependency-groups]
+dev = ["ruff", "ty"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["third_party"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RUF", "NPY", "PTH"]
+
+[tool.ty.src]
+include = ["tools", "bench"]
+
+# The research scripts run inside the oMLX environment, which this project does not depend on.
+[[tool.ty.overrides]]
+include = ["tools/research"]
+[tool.ty.overrides.rules]
+import-not-found = "ignore"

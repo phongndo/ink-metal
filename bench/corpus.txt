@@ -1,0 +1,738 @@
+
+--- FILE: README.md ---
+# nanbeige-metal
+
+A from-scratch inference engine for [Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) on Apple Silicon, written in
+C++20 and Metal through Apple's `metal-cpp`. It runs the official INT4 weights with the official DFlash2 draft model for
+speculative decoding. At run time it needs nothing beyond the system frameworks.
+
+It needs an Apple Silicon Mac with macOS 26 or newer. Xcode is not needed.
+
+## Install
+
+With Nix:
+
+```sh
+nix run github:phongndo/nanbeige-metal#fetch-model   # once: downloads 14 GB, writes a 5 GB file to ~/.cache/nanbeige
+nix run github:phongndo/nanbeige-metal               # chat
+```
+
+In a flake, use `inputs.nanbeige-metal.url = "github:phongndo/nanbeige-metal"` and
+`inputs.nanbeige-metal.packages.aarch64-darwin.default`.
+
+Without Nix, using the Command Line Tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv/):
+
+```sh
+make && sudo make install
+uv run --no-dev tools/fetch_model.py
+```
+
+The 14 GB of official checkpoints stay in `~/.cache/huggingface` and can be deleted afterwards.
+
+## Use
+
+```sh
+nanbeige                          # chat
+nanbeige run "Explain KV caches"  # one answer; "-" reads the prompt from stdin
+nanbeige serve                    # OpenAI-compatible server on http://127.0.0.1:8088/v1
+nanbeige --help                   # sampling, context size, --no-think, --no-spec, ...
+```
+
+### Context size
+
+`--ctx` sets the context size, up to the model's full 524,288 tokens. The default is 16,384, or 32,768 for `serve`. If the size you ask
+for does not fit in memory, the error says what does. Raising the limit alone barely changes the speed, but filling it does. On an M4 Max:
+
+| Tokens in context | Memory for that `--ctx` | Reading it all from scratch | Writing |
+| --- | --- | --- | --- |
+| 26,000 | 12 GB (32,768) | 70 s | 95 tok/s |
+| 58,000 | 19 GB (65,536) | 5 min | 50 tok/s |
+| 131,072 | 32 GB | not measured | |
+| 524,288 | 112 GB | not measured | |
+
+### Server
+
+`nanbeige serve` implements `/v1/chat/completions` with streaming, tool calls and separate `reasoning_content`, and `/v1/models`.
+It answers one request at a time and reuses the context shared with the previous request. `reasoning_effort: "none"` turns reasoning
+off. It listens only on this machine unless you pass `--host`; set `NANBEIGE_API_KEY` to require a key. Penalties, logprobs, images
+and `n > 1` are not supported and are ignored.
+
+For the [Pi](https://pi.dev) coding agent, add this provider to `~/.pi/agent/models.json`:
+
+```json
+"nanbeige": {
+  "baseUrl": "http://127.0.0.1:8088/v1",
+  "api": "openai-completions",
+  "apiKey": "none",
+  "models": [{
+    "id": "nanbeige4.3-3b",
+    "name": "Nanbeige4.3-3B (Metal)",
+    "contextWindow": 32768,
+    "maxTokens": 8192,
+    "reasoning": true,
+    "thinkingLevelMap": { "off": "none" },
+    "compat": { "supportsReasoningEffort": true, "supportsDeveloperRole": false, "maxTokensField": "max_tokens" }
+  }]
+}
+```
+
+## Speed
+
+Tokens per second on an M4 Max (40 GPU cores), greedy, no reasoning trace, up to 512 new tokens. Medians of three rounds
+alternating between the engines (seven for prefill), on a desktop in normal use. "Average" is total tokens over total time for the
+11 prompts in `bench/prompts.json`. Compared with llama.cpp 1.1.0 and MLX 0.32.5 (mlx-lm 0.32.2).
+
+| | average | code (4) | math (3) | chat (4) | prefill, 2,000 tokens |
+|---|---|---|---|---|---|
+| **this engine** | **146** | 153-246 | 197-231 | 87-119 | 851 |
+| this engine, `--no-spec` | 86 | 85-88 | 86-89 | 83-88 | 886 |
+| llama.cpp Q4_K_M + DFlash2 (7 drafts) | 111 | 129-192 | 139-176 | 64-91 | 775 |
+| llama.cpp Q4_K_M | 73 | 70-77 | 72-75 | 67-72 | 786 |
+| MLX 4-bit (group size 64, no drafter) | 94 | 95-98 | 92-95 | 90-96 | 894 |
+
+- Speed with drafting depends on how predictable the text is. Chat and stories sit at the low end.
+- Without drafting MLX is faster. Its weights are smaller, and further from the original model.
+- Decoding slows down with context: without drafting, 48 tok/s at 14,000 tokens.
+
+## Accuracy
+
+Nearly all of the loss against the full-precision model comes from the official INT4 weights themselves. Measured on one code and one
+prose text, as the share of positions where the most likely next token is the same:
+
+| | code | prose |
+|---|---|---|
+| official INT4 in PyTorch vs. bf16 in PyTorch | 92.7% | 86.6% |
+| this engine vs. bf16 in PyTorch | 92.9% | 86.5% |
+| this engine vs. official INT4 in PyTorch | 99.9% | 98.9% |
+
+No task benchmarks have been run.
+
+## How it works
+
+- **Weights.** Nanbeige's own INT4 checkpoint (quantization-aware trained, with sensitive matrices in INT8) is repacked without loss, so that each SIMD lane loads its own piece of an
+  8x8 `simdgroup_matrix` with a single unpack. `lm_head` has a 4-bit copy that picks 32 candidates, which are then rescored with
+  the original bf16 rows.
+- **Kernels** (`src/shaders`). RMSNorm, RoPE, SwiGLU, the residual add and the KV write are folded into the matrix multiplies, so a
+  layer is five dispatches. The residual stream is stored in half precision at 1/4 scale, because raw values reach 31,000.
+- **Decode loop.** The decode state lives on the GPU, which drafts, verifies and advances by itself. The CPU queues three steps
+  ahead and only reads finished tokens.
+- **Speculation.** The drafter proposes 7 tokens per step. Sampling noise is a function of (seed, position, token) and is shared by
+  the drafter and the model, so the output is exactly what the model would have sampled without drafting. `tests/selftest` checks this.
+- **Shaders** are embedded as source and compiled by macOS at startup, which takes 0.4 s the first time and is cached after that.
+- **Compiler trap.** Loops over small arrays of matrices need an explicit `UNROLL` (`src/shaders/common.h`). Without it the
+  compiler keeps them in stack memory, and throughput fell from about 13 to 2 TFLOPS in the attention kernel.
+
+## Limits
+
+- Only the 3B model's shape is supported, and one sequence at a time.
+- Tuned and tested on one machine, an M4 Max (40 GPU cores).
+- `--no-spec` uses different kernels, so its rounding differs and long greedy outputs can diverge from the default mode.
+- `--top-k` is capped at 32.
+- Reasoning from earlier turns is dropped from the context in chat and kept when the request has tools, as the model card recommends.
+
+## Tests and tools
+
+```sh
+M=~/.cache/nanbeige/nanbeige4.3-3b.nbm
+make build/selftest && ./build/selftest $M                            # repeatability, speculative == sequential
+make && uv run tests/server_test.py build/nanbeige $M                 # the server, with real generation
+make build/tokcli                                                     # for the next two
+uv run tests/tokenizer_test.py HF_MODEL_DIR $M build/tokcli
+uv run tests/chat_test.py HF_MODEL_DIR $M build/tokcli
+make lint                                                             # ruff and ty on the Python scripts
+./build/nanbeige profile                                              # GPU time per stage
+uv run bench/compare.py 3 --llama TARGET.gguf DRAFT.gguf --mlx PYTHON MODEL_DIR
+```
+
+The Python scripts are a [uv](https://docs.astral.sh/uv/) project: `uv run` installs the versions locked in `uv.lock`. `nix develop` provides
+uv and the compiler, and `direnv allow` loads them whenever you enter the directory.
+
+`selftest` also compares every layer with PyTorch if given reference data for three texts named `short.txt` (at most 128 tokens),
+`code.txt` and `prose.txt`:
+
+```sh
+INT4=INT4_MODEL_DIR uv run tools/oracle.py HF_MODEL_DIR build/ref-int4 short.txt code.txt prose.txt
+uv run tools/oracle.py HF_MODEL_DIR build/ref-bf16 short.txt code.txt prose.txt
+./build/selftest $M build/ref-int4 build/ref-bf16
+```
+
+## License
+
+MIT. `third_party/metal-cpp` is Apple's, under Apache 2.0. The model weights are not included and have their own license; see the
+[model card](https://huggingface.co/Nanbeige/Nanbeige4.3-3B). This project is not affiliated with Nanbeige.
+
+--- FILE: src/engine.cpp ---
+#define NS_PRIVATE_IMPLEMENTATION
+#define MTL_PRIVATE_IMPLEMENTATION
+#include <Foundation/Foundation.hpp>
+#include "engine.hpp"
+#include "json.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <deque>
+#include <fcntl.h>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// The shaders ship as source and are compiled by the system at startup (0.4 s the first time, then cached by macOS), so building
+// needs neither Xcode nor its Metal toolchain.
+__asm__(".section __TEXT,__const\n.globl _nb_shaders\n_nb_shaders:\n.incbin \"build/shaders.metal\"\n.byte 0\n.text\n");
+extern "C" const char nb_shaders[];
+
+enum { OUT_PLAIN, OUT_QKV, OUT_QKV_RAW, OUT_SWIGLU, OUT_RESID, OUT_HEAD };
+static constexpr uint32_t MAX_ROWS = 512, NSPLIT = 10, VSPLIT = 5;
+static constexpr float H_EPS = NORM_EPS * H_SCALE * H_SCALE, DH_EPS = NORM_EPS * DH_SCALE * DH_SCALE;
+static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static void check(bool ok, const std::string& m) { if (!ok) throw std::runtime_error(m); }
+
+// Thin recorder over a concurrent compute encoder: barriers are explicit, so independent dispatches overlap.
+struct Engine::Enc {
+    MTL::CommandQueue* q; MTL::CommandBuffer* cb; MTL::ComputeCommandEncoder* e; std::vector<MTL::CommandBuffer*> earlier;
+    Enc(MTL::CommandQueue* queue) : q(queue) { open(); }
+    void open() { cb = q->commandBufferWithUnretainedReferences(); e = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent); }
+    void next() { commit(); earlier.push_back(cb); open(); }   // sends off what was recorded and continues in a new command buffer
+    void barrier() { e->memoryBarrier(MTL::BarrierScopeBuffers); }
+    void pipe(MTL::ComputePipelineState* p) { e->setComputePipelineState(p); }
+    void buf(int i, const MTL::Buffer* b, size_t o = 0) { e->setBuffer(b, o, i); }
+    template <class T> void arg(int i, const T& v) { e->setBytes(&v, sizeof v, i); }
+    void tgm(int i, size_t n) { e->setThreadgroupMemoryLength((n + 15) / 16 * 16, i); }
+    void groups(uint32_t x, uint32_t y, uint32_t z, uint32_t per) { e->dispatchThreadgroups(MTL::Size(x, y, z), MTL::Size(per, 1, 1)); }
+    void threads(uint32_t x, uint32_t y, uint32_t per) { e->dispatchThreads(MTL::Size(x, y, 1), MTL::Size(per, 1, 1)); }
+    void commit() { e->endEncoding(); cb->commit(); }
+    void wait() {
+        cb->waitUntilCompleted(); earlier.push_back(cb);
+        for (auto* c : earlier) check(c->status() == MTL::CommandBufferStatusCompleted, c->error() ? c->error()->localizedDescription()->utf8String() : "GPU error");
+    }
+};
+
+MTL::Buffer* Engine::alloc(size_t n) { auto* b = dev->newBuffer(n, MTL::ResourceStorageModeShared); check(b, "allocation failed"); rset->addAllocation(b); return b; }
+
+MTL::ComputePipelineState* Engine::pso(const std::string& name, int in, int out, int split) {
+    const std::string key = name + "/" + std::to_string(in) + "/" + std::to_string(out) + "/" + std::to_string(split);
+    if (auto it = psos.find(key); it != psos.end()) return it->second;
+    NS::Error* err = nullptr; auto* fcv = MTL::FunctionConstantValues::alloc()->init();
+    if (in >= 0) { fcv->setConstantValue(&in, MTL::DataTypeInt, NS::UInteger(0)); fcv->setConstantValue(&out, MTL::DataTypeInt, NS::UInteger(1)); fcv->setConstantValue(&split, MTL::DataTypeInt, NS::UInteger(2)); }
+    auto* f = lib->newFunction(NS::String::string(name.c_str(), NS::UTF8StringEncoding), fcv, &err); check(f, "missing kernel " + name);
+    auto* p = dev->newComputePipelineState(f, &err); check(p, name + ": " + (err ? err->localizedDescription()->utf8String() : "pipeline error")); f->release(); fcv->release();
+    return psos[key] = p;
+}
+
+Engine::Engine(const std::string& path, uint32_t ctx, bool shrink) {
+    auto* pool = NS::AutoreleasePool::alloc()->init(); NS::Error* err = nullptr;
+    dev = MTL::CreateSystemDefaultDevice(); check(dev, "no Metal device"); queue = dev->newCommandQueue();
+    auto* co = MTL::CompileOptions::alloc()->init(); co->setLanguageVersion(MTL::LanguageVersion4_0); lib = dev->newLibrary(NS::String::string(nb_shaders, NS::UTF8StringEncoding), co, &err); co->release();
+    check(lib, std::string("cannot compile the shaders (macOS 26 or newer is required): ") + (err ? err->localizedDescription()->utf8String() : ""));
+    auto* rd = MTL::ResidencySetDescriptor::alloc()->init(); rset = dev->newResidencySet(rd, &err); rd->release(); check(rset, "residency set");
+
+    int fd = open(path.c_str(), O_RDONLY); check(fd >= 0, "cannot open " + path); struct stat sb; fstat(fd, &sb);
+    auto* map = (char*)mmap(nullptr, sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd); check(map != MAP_FAILED && !memcmp(map, "NBM1", 4), "not an .nbm file");
+    base = *(uint32_t*)(map + 4); const json::Value J = json::parse(std::string(map + 12, *(uint32_t*)(map + 8))); const auto& c = J["config"];
+    auto u = [&](const char* k) { return (uint32_t)c[k].num(); };
+    cfg = {u("hidden"), u("ffn"), u("n_q"), u("n_kv"), u("head_dim"), u("layers"), u("loops"), u("vocab"), u("eos"), u("draft_layers"), u("block"), u("mask_token"), u("sel_rank"), u("sel_k"), (float)c["eps"].num(), c["rope_theta"].num(), {}};
+    for (auto& t : c["taps"].arr()) cfg.taps.push_back((uint32_t)t.num());
+    check(cfg.n_q == 48 && cfg.n_kv == 8 && cfg.head_dim == 128 && cfg.hidden == 3072 && cfg.block == BLOCK && cfg.taps.size() == 5, "unsupported model shape");
+    model = dev->newBuffer(map, (sb.st_size + 16383) / 16384 * 16384, MTL::ResourceStorageModeShared, nullptr); check(model, "cannot map model"); rset->addAllocation(model);
+    auto at = [&](const std::string& n) { return base + (size_t)J["tensors"][n]["offset"].num(); };
+    auto mat = [&](const std::string& n) { const auto& t = J["tensors"][n + ".W"]; Mat m{model, at(n + ".W"), at(n + ".S"), 0, (uint32_t)t["bits"].num(), (uint32_t)t["I"].num(), (uint32_t)t["O"].num(), (uint32_t)t["R"].num(), 0, n[0] == 'd'};   // f32 accumulators for the drafter, whose inputs are larger; elsewhere sums peak at 11% of half's range
+        if (m.bits == 4) m.Z = at(n + ".Z"); m.tiles = m.O / (8 * m.R); return m; };
+    auto layer = [&](const std::string& p) { return Layer{mat(p + ".qkv"), mat(p + ".o"), mat(p + ".gu"), mat(p + ".down"), at(p + ".n1"), at(p + ".n2")}; };
+    for (uint32_t l = 0; l < cfg.layers; l++) tl.push_back(layer("t" + std::to_string(l)));
+    for (uint32_t l = 0; l < cfg.draft_layers; l++) { const std::string p = "d" + std::to_string(l); dl.push_back({layer(p), mat(p + ".attention_conv.proj"), mat(p + ".mlp_conv.proj"), at(p + ".attention_conv.base"), at(p + ".mlp_conv.base"), at(p + ".qnorm"), at(p + ".knorm")}); }
+    head = mat("head"); fc = mat("d.fc"); for (const char* n : {"norm", "embed", "head16", "d.hidden_norm", "d.norm", "d.pred", "d.succ", "d.hproj"}) off[n] = at(n);
+
+    const uint32_t H = cfg.hidden, R = MAX_ROWS, NL = cfg.layers * cfg.loops; const size_t h2 = 2;
+    auto layer_bytes = [&](size_t c) { return cfg.n_kv * c * 128 * h2 * 2; };
+    auto score_rows = [&](size_t c) { return std::max<size_t>(c * 48 * 32, std::min<size_t>(32u << 20, c * 48 * R)); };
+    auto need = [&](size_t c) { return model->length() + layer_bytes(c) * (NL + cfg.draft_layers) + score_rows(c) * 17 / 8 + c * 512 + (256u << 20); };   // the last term covers the fixed buffers
+    check(ctx >= 1 && ctx <= MAX_CTX, "--ctx must be between 1 and " + std::to_string(MAX_CTX) + ", the most the model supports");
+    // The spare CTX_ALIGN positions take the padding of prompts, which are processed in multiples of 32 rows.
+    cap = (ctx + CTX_ALIGN - 1) / CTX_ALIGN * CTX_ALIGN + CTX_ALIGN; const size_t limit = dev->recommendedMaxWorkingSetSize(), comfortable = limit / 10 * 9;   // leaves some for other apps
+    if (need(cap) > (shrink ? comfortable : limit)) {
+        uint32_t fit = cap; while (fit > CTX_ALIGN && need(fit) > comfortable) fit -= CTX_ALIGN; char m[256];
+        check(fit >= 1024, "this Mac's GPU has too little memory for the model"); snprintf(m, sizeof m, "a context of %u tokens needs %.0f GB, but this Mac's GPU can use %.0f GB; --ctx %u fits with some room to spare", ctx, need(cap) / 1e9, limit / 1e9, fit - CTX_ALIGN);
+        check(shrink, m); cap = fit;
+    }
+    kv_layer_bytes = layer_bytes(cap); for (uint32_t i = 0; i < NL; i++) kv.push_back(alloc(kv_layer_bytes)); for (uint32_t i = 0; i < cfg.draft_layers; i++) dkv.push_back(alloc(kv_layer_bytes));
+    rope = alloc((size_t)(cap + 16) * 64 * 8); auto* r = (float*)rope->contents();
+    double freq[64]; for (int i = 0; i < 64; i++) freq[i] = std::pow(cfg.rope_theta, -2.0 * i / 128);
+    for (uint32_t p = 0; p < cap + 16; p++) for (int i = 0; i < 64; i++) { const double a = p * freq[i]; r[(p * 64 + i) * 2] = (float)std::cos(a); r[(p * 64 + i) * 2 + 1] = (float)std::sin(a); }
+    state = alloc(sizeof(State)); ring = alloc(sizeof(Record) * RING); toks = alloc(4 * (R + 16)); memset(state->contents(), 0, sizeof(State));
+    h = alloc(R * H * h2); ss = alloc(R * SS_SLOTS * 4); ss2 = alloc(R * SS_SLOTS * 4); q = alloc((size_t)R * 8192 * h2); att = alloc((size_t)std::max(R, VSPLIT * BLOCK) * 6144 * h2); mz = alloc(VSPLIT * BLOCK * 48 * 4);
+    const size_t sc_rows = score_rows(cap); sc = alloc(sc_rows * 2); smax = alloc(sc_rows / 32 * 4);
+    o = alloc((size_t)R * 6144 * h2); z = alloc((size_t)R * cfg.ffn * h2); x = alloc(R * H * h2); logits = alloc((size_t)BLOCK * cfg.vocab * h2); tmax = alloc((size_t)BLOCK * head.tiles * 4); cands = alloc(sizeof(Cand) * BLOCK * NCAND);
+    taps = alloc((size_t)R * H * 5 * h2); dh = alloc(R * H * h2); dx = alloc(R * H * h2); dy = alloc((size_t)R * 8192 * h2); dyn = alloc(BLOCK * 768 * h2); dp = alloc(BLOCK * H * h2); gate = alloc(BLOCK * 256 * 4); dump = nullptr;
+    rset->commit(); rset->requestResidency(); queue->addResidencySet(rset); pool->release();
+    // Compile the pipelines and fault in the weights now, not during the first prompt.
+    const uint32_t warm[33] = {}; const SampleP s{0, 1, 0, 0}; for (uint32_t n : {33u, 1u}) prefill(std::span(warm, n), 0, s); for (Mode m : {Mode::Plain, Mode::Spec}) generate(m, 1, s, [](auto) { return false; });
+    memset(state->contents(), 0, sizeof(State));
+}
+Engine::~Engine() { queue->release(); }
+
+void Engine::mm(Enc& e, const Mat& m, uint32_t rows, int in, int out, MTL::Buffer* X, MTL::Buffer* Y, MTL::Buffer* ssin, size_t norm, MTL::Buffer* ssout, MTL::Buffer* kvb, uint32_t tile0, uint32_t ntiles) {
+    // Few wide rows (R=2 tiles) need column splitting to fill the GPU when the batch is small; large batches parallelise over rows.
+    const int split = rows > BLOCK || out == OUT_HEAD ? 1 : rows == 1 && m.R == 4 ? 4 : 8, tb = rows > BLOCK ? 4 : 1;
+    if (rows == 1) e.pipe(pso("qmv_b" + std::to_string(m.bits) + "_r" + std::to_string(m.R), in, out, split));
+    else e.pipe(pso(std::string("qmm_") + (m.wide ? "float" : "half") + "_b" + std::to_string(m.bits) + "_r" + std::to_string(m.R) + "_t" + std::to_string(tb), in, out, split));
+    e.buf(0, m.b, m.W); e.buf(1, m.b, m.S); e.buf(2, m.b, m.Z); e.buf(3, X); e.buf(4, ssin ? ssin : ss); e.buf(5, model, norm); e.buf(6, Y); e.buf(7, ssout ? ssout : ss2);
+    if (!kvb) kvb = kv[0]; e.buf(8, kvb); e.buf(9, kvb, kv_layer_bytes / 2); e.buf(10, rope); e.buf(11, state); const float gain = (X == z ? 1 / Z_SCALE : 1) * (out == OUT_RESID ? H_SCALE : out == OUT_SWIGLU ? Z_SCALE : 1); e.arg(12, MMP{m.I, m.O, rows, tile0, cap, gain});
+    e.tgm(0, split * m.R * tb * 32 * 8); e.groups(ntiles ? ntiles : m.tiles, rows == 1 ? 1 : (rows + 8 * tb - 1) / (8 * tb), 1, 32 * split);
+}
+
+void Engine::attention(Enc& e, uint32_t rows, MTL::Buffer* kvb, bool causal, uint32_t upper) {
+    const int mode = rows == 1 ? 0 : rows <= BLOCK ? 1 : 2; const uint32_t groups = mode == 0 ? 8 : mode == 1 ? 16 : 48; const std::string sfx = std::to_string(mode);
+    // Decode: the GPU knows the true length, so the split is fixed. Batches: the length is known here and the score buffer bounds the rows per pass.
+    const uint32_t tiles = mode == 2 ? (upper + 31) / 32 : cap / 32, ns = mode == 2 ? (tiles + 3) / 4 : NSPLIT, nv = mode == 2 ? 1 : VSPLIT, all = mode == 2 ? (rows + 31) / 32 * 32 : rows;
+    const uint32_t step = mode == 2 ? std::clamp<uint32_t>((uint32_t)(sc->length() / (48ull * tiles * 32 * 2)) / 32 * 32, 32, all) : all;
+    for (uint32_t r0 = 0; r0 < all; r0 += step) {
+        const uint32_t z = mode == 2 ? std::min(step, all - r0) / 32 : 1; const AttnP p{all, cap, ns, nv, causal, rows, r0, tiles, groups}; if (r0) e.barrier();
+        e.pipe(pso("attn_score_" + sfx)); e.buf(0, q); e.buf(1, kvb); e.buf(2, sc); e.buf(3, smax); e.arg(4, p); e.buf(5, state); e.groups(ns, groups, z, 32); e.barrier();
+        e.pipe(pso("attn_value_" + sfx)); e.buf(0, sc); e.buf(1, smax); e.buf(2, kvb, kv_layer_bytes / 2); e.buf(3, nv == 1 ? o : att); e.buf(4, mz); e.arg(5, p); e.buf(6, state); e.groups(nv, groups, z * 4, 32);
+        if (nv > 1) { e.barrier(); e.pipe(pso("attn_merge")); e.buf(0, att); e.buf(1, mz); e.buf(2, o); e.arg(3, p); e.groups(48, rows, 1, 32); }
+    }
+}
+
+// Runs `rows` tokens (already embedded in h/ss) through all loops. KV is written at state.pos.
+// With `split`, long contexts are spread over several command buffers: macOS aborts ones that run for too long, and the screen stays responsive.
+void Engine::target(Enc& e, uint32_t rows, uint32_t upper, bool dump_h, bool split) {
+    MTL::Buffer* s = ss; uint32_t tap = 0; size_t work = 0;
+    for (uint32_t il = 0; il < cfg.layers * cfg.loops; il++) {
+        const Layer& L = tl[il % cfg.layers];
+        e.barrier(); mm(e, L.qkv, rows, 1, OUT_QKV, h, q, s, L.n1, nullptr, kv[il]);
+        e.barrier(); attention(e, rows, kv[il], true, upper);
+        e.barrier(); mm(e, L.o, rows, 0, OUT_RESID, o, h, nullptr, 0, ss, nullptr); s = ss;
+        e.barrier(); mm(e, L.gu, rows, 1, OUT_SWIGLU, h, z, s, L.n2, nullptr, nullptr);
+        e.barrier(); mm(e, L.down, rows, 0, OUT_RESID, z, h, nullptr, 0, ss, nullptr);
+        auto copy = [&](MTL::Buffer* dst, size_t doff, uint32_t stride, uint32_t col) { e.pipe(pso("copy_rows")); e.buf(0, h); e.buf(1, dst, doff); e.arg(2, RowP{rows, cfg.hidden, stride, col, 1}); e.threads(cfg.hidden / 4, rows, 32); };
+        if (tap < cfg.taps.size() && cfg.taps[tap] == il) { e.barrier(); copy(taps, 0, cfg.hidden * 5, cfg.hidden * tap++); }
+        if (dump_h) { e.barrier(); copy(dump, (size_t)il * MAX_ROWS * cfg.hidden * 2, cfg.hidden, 0); }
+        if ((il + 1) % cfg.layers == 0 && il + 1 < cfg.layers * cfg.loops) {   // the final norm is also applied between loops
+            e.barrier(); e.pipe(pso("norm_rows")); e.buf(0, h); e.buf(1, model, off["norm"]); e.buf(2, h); e.buf(3, ss); e.arg(4, RowP{rows, cfg.hidden, 1, 0, H_SCALE, H_EPS}); e.tgm(0, 16); e.groups(rows, 1, 1, 128);
+        }
+        work += (size_t)rows * upper; if (split && work > (64u << 20)) { e.next(); work = 0; }   // about 0.25 s on an M4 Max
+    }
+}
+
+// hidden -> norm -> 4-bit head -> exact top candidates rescored with the bf16 head.
+void Engine::head_topk(Enc& e, uint32_t rows, MTL::Buffer* hidden, size_t norm, float eps, MTL::Buffer* xout) {
+    e.barrier(); e.pipe(pso("norm_rows")); e.buf(0, hidden); e.buf(1, model, norm); e.buf(2, xout); e.buf(3, ss2); e.arg(4, RowP{rows, cfg.hidden, 0, 0, 1, eps}); e.tgm(0, 16); e.groups(rows, 1, 1, 128);
+    e.barrier(); mm(e, head, rows, 0, OUT_HEAD, xout, logits, nullptr, 0, tmax, nullptr);
+    e.barrier(); e.pipe(pso("topk")); e.buf(0, logits); e.buf(1, tmax); e.buf(2, xout); e.buf(3, model, off["head16"]); e.buf(4, cands); e.arg(5, RowP{rows, cfg.vocab, head.tiles, 0, 1});
+    e.tgm(0, std::max<size_t>(head.tiles, 4096) * 2); e.tgm(1, 32); e.tgm(2, 16); e.tgm(3, 512); e.tgm(4, NCAND * 4); e.tgm(5, 512); e.tgm(6, 512); e.groups(rows, 1, 1, 128);
+}
+
+// Project captured target states into the drafter's KV cache at state.pos.
+void Engine::draft_context(Enc& e, uint32_t rows) {
+    e.barrier(); mm(e, fc, rows, 0, OUT_PLAIN, taps, dh, nullptr, 0, nullptr, nullptr);
+    e.barrier(); e.pipe(pso("norm_rows")); e.buf(0, dh); e.buf(1, model, off["d.hidden_norm"]); e.buf(2, dx); e.buf(3, ss2); e.arg(4, RowP{rows, cfg.hidden, 0, 0, 1, H_EPS}); e.tgm(0, 16); e.groups(rows, 1, 1, 128);
+    for (uint32_t l = 0; l < cfg.draft_layers; l++) {
+        const auto& L = dl[l]; e.barrier(); mm(e, L.qkv, rows, 0, OUT_QKV_RAW, dx, dy, nullptr, 0, nullptr, nullptr, 192, 64);
+        e.barrier(); e.pipe(pso("qk_norm_rope")); e.buf(0, dy); e.buf(1, model, L.qn); e.buf(2, model, L.kn); e.buf(3, q); e.buf(4, dkv[l]); e.buf(5, dkv[l], kv_layer_bytes / 2); e.buf(6, rope); e.buf(7, state); e.arg(8, RowP{rows, 0, 48, cap, 1}); e.groups(16, rows, 1, 32);
+    }
+}
+
+// One denoising pass over [anchor, mask x 7], then the candidate selector. Leaves drafts in state.tokens[1..7].
+void Engine::draft_block(Enc& e, const SampleP& s) {
+    const uint32_t B = BLOCK, H = cfg.hidden;
+    e.barrier(); e.pipe(pso("embed")); e.buf(0, state, offsetof(State, tokens)); e.buf(1, model, off["embed"]); e.buf(2, dh); e.buf(3, ss2); e.arg(4, RowP{B, H, 1, cfg.mask_token, DH_SCALE}); e.groups(H / 128, B, 1, 32);
+    auto norm = [&](size_t w) { e.barrier(); e.pipe(pso("norm_rows")); e.buf(0, dh); e.buf(1, model, w); e.buf(2, dx); e.buf(3, ss2); e.arg(4, RowP{B, H, 0, 0, 1, DH_EPS}); e.tgm(0, 16); e.groups(B, 1, 1, 128); };
+    auto conv = [&](MTL::Buffer* in, size_t w, MTL::Buffer* out, uint32_t side) { e.barrier(); e.pipe(pso("conv")); e.buf(0, in); e.buf(1, dyn); e.buf(2, model, w); e.buf(3, out); e.arg(4, RowP{B, H, side, 0, DH_SCALE}); e.threads(H / 4, B, 32); };
+    for (uint32_t l = 0; l < cfg.draft_layers; l++) {
+        const auto& L = dl[l];
+        norm(L.n1); e.barrier(); mm(e, L.aproj, B, 0, OUT_PLAIN, dx, dyn, nullptr, 0, nullptr, nullptr); conv(dx, L.abase, dp, 0);
+        e.barrier(); mm(e, L.qkv, B, 0, OUT_QKV_RAW, dp, dy, nullptr, 0, nullptr, nullptr);
+        e.barrier(); e.pipe(pso("qk_norm_rope")); e.buf(0, dy); e.buf(1, model, L.qn); e.buf(2, model, L.kn); e.buf(3, q); e.buf(4, dkv[l]); e.buf(5, dkv[l], kv_layer_bytes / 2); e.buf(6, rope); e.buf(7, state); e.arg(8, RowP{B, 0, 0, cap, 1}); e.groups(64, B, 1, 32);
+        e.barrier(); attention(e, B, dkv[l], false, 0);
+        e.barrier(); mm(e, L.o, B, 0, OUT_PLAIN, o, dx, nullptr, 0, nullptr, nullptr); conv(dx, L.abase, dh, 1);
+        norm(L.n2); e.barrier(); mm(e, L.mproj, B, 0, OUT_PLAIN, dx, dyn, nullptr, 0, nullptr, nullptr); conv(dx, L.mbase, dp, 0);
+        e.barrier(); mm(e, L.gu, B, 0, OUT_SWIGLU, dp, z, nullptr, 0, nullptr, nullptr);
+        e.barrier(); mm(e, L.down, B, 0, OUT_PLAIN, z, dx, nullptr, 0, nullptr, nullptr); conv(dx, L.mbase, dh, 1);
+    }
+    head_topk(e, B, dh, off["d.norm"], DH_EPS, dx);
+    e.pipe(pso("sel_proj")); e.buf(0, dx); e.buf(1, model, off["d.hproj"]); e.buf(2, gate); e.threads(256, B, 32);
+    e.barrier(); e.pipe(pso("sel_walk")); e.buf(0, cands); e.buf(1, gate); e.buf(2, model, off["d.pred"]); e.buf(3, model, off["d.succ"]); e.buf(4, state); e.arg(5, s); e.groups(1, 1, 1, 32);
+}
+
+uint32_t Engine::prefill(std::span<const uint32_t> t, uint32_t pos, const SampleP& s, double* seconds) {
+    check(!t.empty() && pos + t.size() + BLOCK < capacity(), "prompt does not fit in the context (--ctx)");
+    auto* st = (State*)state->contents(); st->pos = pos; const double t0 = now(); const uint32_t H = cfg.hidden, slot = st->step % RING;
+    for (size_t i = 0; i < t.size(); i += MAX_ROWS) {
+        const uint32_t n = (uint32_t)std::min<size_t>(MAX_ROWS, t.size() - i), rows = (n + 31) / 32 * 32; const bool last = i + n == t.size(); auto* pool = NS::AutoreleasePool::alloc()->init();
+        memset(toks->contents(), 0, rows * 4); memcpy(toks->contents(), t.data() + i, n * 4);
+        Enc e(queue); e.pipe(pso("embed")); e.buf(0, toks); e.buf(1, model, off["embed"]); e.buf(2, h); e.buf(3, ss); e.arg(4, RowP{rows, H, 0, 0, H_SCALE}); e.groups(H / 128, rows, 1, 32);
+        target(e, rows, pos + (uint32_t)i + rows, false, true);
+        if (last) { e.barrier(); e.pipe(pso("pick_row")); e.buf(0, h); e.buf(1, x); e.arg(2, RowP{1, H, n - 1, 0, 1}); e.threads(H / 4, 1, 32); }
+        draft_context(e, rows); e.barrier(); e.pipe(pso("advance")); e.buf(0, state); e.arg(1, RowP{0, 0, n, 0, 0}); e.threads(1, 1, 1);
+        if (last) { head_topk(e, 1, x, off["norm"], H_EPS, dx); e.barrier(); e.pipe(pso("first_token")); e.buf(0, cands); e.buf(1, state); e.buf(2, ring); e.arg(3, s); e.groups(1, 1, 1, 32); }
+        e.commit(); e.wait(); pool->release();
+    }
+    if (seconds) *seconds = now() - t0; return ((Record*)ring->contents())[slot].tokens[0];
+}
+
+GenStats Engine::generate(Mode mode, uint32_t max_new, const SampleP& s, const std::function<bool(std::span<const uint32_t>)>& on_tokens) {
+    // The GPU owns the decode state, so steps are encoded ahead of time and run back to back; the CPU only drains the ring.
+    GenStats g; auto* st = (State*)state->contents(); const uint32_t rows = mode == Mode::Plain ? 1 : BLOCK, H = cfg.hidden; uint32_t step = st->step, pos = st->pos; bool run = true;
+    std::deque<std::pair<MTL::CommandBuffer*, uint32_t>> fly; const double t0 = now(); auto* outer = NS::AutoreleasePool::alloc()->init();
+    uint32_t enc_step = step;
+    while (run || !fly.empty()) {
+        while (run && fly.size() < 3 && pos + BLOCK * (fly.size() + 2) < capacity()) {
+            auto* pool = NS::AutoreleasePool::alloc()->init(); Enc e(queue);
+            if (mode == Mode::Spec) draft_block(e, s);
+            e.barrier(); e.pipe(pso("embed")); e.buf(0, state, offsetof(State, tokens)); e.buf(1, model, off["embed"]); e.buf(2, h); e.buf(3, ss); e.arg(4, RowP{rows, H, 0, 0, H_SCALE}); e.groups(H / 128, rows, 1, 32);
+            target(e, rows, 0); head_topk(e, rows, h, off["norm"], H_EPS, x); if (mode == Mode::Spec) draft_context(e, rows);
+            e.barrier(); e.pipe(pso("verify")); e.buf(0, cands); e.buf(1, state); e.buf(2, ring); e.arg(3, s); e.arg(4, RowP{0, 0, mode == Mode::Spec ? (uint32_t)BLOCK : 1u, 0, 0}); e.groups(1, 1, 1, 32);
+            e.cb->retain(); e.commit(); fly.push_back({e.cb, enc_step++}); pool->release();
+        }
+        if (fly.empty()) { g.full = true; break; }
+        auto [cb, sidx] = fly.front(); fly.pop_front(); cb->waitUntilCompleted(); check(cb->status() == MTL::CommandBufferStatusCompleted, "GPU error during decode"); g.gpu_seconds += cb->GPUEndTime() - cb->GPUStartTime(); cb->release();
+        if (!run) continue;
+        const Record& r = ((Record*)ring->contents())[sidx % RING]; pos = r.pos + r.n; g.steps++; g.tokens += r.n;
+        g.seconds = now() - t0; if (!on_tokens({r.tokens, r.n}) || g.tokens >= max_new) run = false;
+    }
+    outer->release(); return g;
+}
+
+std::vector<std::pair<std::string, double>> Engine::profile(uint32_t rows, uint32_t pos) {
+    auto* st = (State*)state->contents(); std::vector<std::pair<std::string, double>> out; const uint32_t NL = cfg.layers * cfg.loops, H = cfg.hidden;
+    auto time = [&](const char* name, auto body) { double best = 1e9; for (int i = 0; i < 5; i++) { st->pos = pos; Enc e(queue); body(e); e.commit(); e.wait(); best = std::min(best, e.cb->GPUEndTime() - e.cb->GPUStartTime()); } out.push_back({name, best * 1e3}); };
+    auto each = [&](auto f) { return [&, f](Enc& e) { for (uint32_t i = 0; i < NL; i++) { e.barrier(); f(e, tl[i % cfg.layers], i); } }; };
+    time("qkv", each([&](Enc& e, const Layer& L, uint32_t i) { mm(e, L.qkv, rows, 1, OUT_QKV, h, q, ss, L.n1, nullptr, kv[i]); }));
+    time("attn", each([&](Enc& e, const Layer&, uint32_t i) { attention(e, rows, kv[i], true, pos + rows); }));
+    time("o", each([&](Enc& e, const Layer& L, uint32_t) { mm(e, L.o, rows, 0, OUT_RESID, o, h, nullptr, 0, ss, nullptr); }));
+    time("gate_up", each([&](Enc& e, const Layer& L, uint32_t) { mm(e, L.gu, rows, 1, OUT_SWIGLU, h, z, ss, L.n2, nullptr, nullptr); }));
+    time("down", each([&](Enc& e, const Layer& L, uint32_t) { mm(e, L.down, rows, 0, OUT_RESID, z, h, nullptr, 0, ss, nullptr); }));
+    time("target total", [&](Enc& e) { e.pipe(pso("embed")); e.buf(0, toks); e.buf(1, model, off["embed"]); e.buf(2, h); e.buf(3, ss); e.arg(4, RowP{rows, H, 0, 0, H_SCALE}); e.groups(H / 128, rows, 1, 32); target(e, rows, pos + rows); });
+    if (rows <= BLOCK) time("head+topk", [&](Enc& e) { head_topk(e, rows, h, off["norm"], H_EPS, x); });
+    time("draft context", [&](Enc& e) { draft_context(e, rows); });
+    if (rows == BLOCK) time("draft block", [&](Enc& e) { draft_block(e, SampleP{0, 1, 0, 0}); });
+    time("256 empty barriers", [&](Enc& e) { for (int i = 0; i < 256; i++) { e.barrier(); e.pipe(pso("advance")); e.buf(0, state); e.arg(1, RowP{0, 0, 0, 0, 0}); e.threads(1, 1, 1); } });
+    return out;
+}
+
+std::vector<float> Engine::probe_draft(uint32_t anchor, uint32_t layers, std::vector<uint32_t>& drafts) {
+    auto* st = (State*)state->contents(); st->tokens[0] = anchor; const uint32_t keep = cfg.draft_layers; cfg.draft_layers = layers; Enc e(queue); draft_block(e, SampleP{0, 1, 0, 0}); e.commit(); e.wait(); cfg.draft_layers = keep;
+    drafts.assign(st->tokens + 1, st->tokens + BLOCK); std::vector<float> r(BLOCK * cfg.hidden); for (size_t i = 0; i < r.size(); i++) r[i] = ((__fp16*)dh->contents())[i] / DH_SCALE; return r;
+}
+
+void Engine::trace(std::span<const uint32_t> t, uint32_t M, std::vector<float>* hidden, std::vector<float>* lg, std::vector<Cand>* cd) {
+    auto* pool = NS::AutoreleasePool::alloc()->init(); auto* st = (State*)state->contents(); st->pos = 0; const uint32_t H = cfg.hidden, NL = cfg.layers * cfg.loops, T = (uint32_t)t.size();
+    if (hidden && !dump) { dump = alloc((size_t)NL * MAX_ROWS * H * 2); rset->commit(); }
+    if (hidden) hidden->resize((size_t)NL * T * H); if (lg) lg->resize((size_t)T * cfg.vocab); if (cd) cd->resize(T * NCAND);
+    for (uint32_t i = 0; i < T; i += M) {
+        const uint32_t n = std::min(M, T - i); memset(toks->contents(), 0, M * 4); memcpy(toks->contents(), t.data() + i, n * 4);
+        { Enc e(queue); e.pipe(pso("embed")); e.buf(0, toks); e.buf(1, model, off["embed"]); e.buf(2, h); e.buf(3, ss); e.arg(4, RowP{M, H, 0, 0, H_SCALE}); e.groups(H / 128, M, 1, 32); target(e, M, i + M, hidden != nullptr); e.commit(); e.wait(); }
+        if (hidden) for (uint32_t l = 0; l < NL; l++) for (uint32_t m = 0; m < n; m++) { auto* a = (__fp16*)dump->contents() + ((size_t)l * MAX_ROWS + m) * H; for (uint32_t k = 0; k < H; k++) (*hidden)[((size_t)l * T + i + m) * H + k] = a[k] / H_SCALE; }
+        if (lg || cd) for (uint32_t m = 0; m < n; m += BLOCK) {
+            const uint32_t k = M == 1 ? 1 : BLOCK; Enc e(queue); e.pipe(pso("copy_rows")); e.buf(0, h, (size_t)m * H * 2); e.buf(1, dh); e.arg(2, RowP{k, H, H, 0, 1}); e.threads(H / 4, k, 32); head_topk(e, k, dh, off["norm"], H_EPS, x); e.commit(); e.wait();
+            for (uint32_t j = 0; j < k && m + j < n; j++) { if (lg) { auto* a = (__fp16*)logits->contents() + (size_t)j * cfg.vocab; for (uint32_t v = 0; v < cfg.vocab; v++) (*lg)[(size_t)(i + m + j) * cfg.vocab + v] = a[v]; }
+                if (cd) memcpy(cd->data() + (i + m + j) * NCAND, (Cand*)cands->contents() + j * NCAND, sizeof(Cand) * NCAND); }
+        }
+        st->pos += n;
+    }
+    pool->release();
+}
+
+--- FILE: src/shaders/qmm.metal ---
+#include "common.h"
+#include "types.h"
+// Fused quantized matmul:  Y[m][r] = sum_c W[r][c] X[m][c], with the cheap neighbouring ops folded in.
+//
+// Weight layout ("frag layout"); R = 8-row blocks per tile, g = group of 32 columns, lane = SIMD lane:
+//   4-bit  W: uint  [tile][g][b][lane]     S: bfloat [tile][g][b][row8]     Z: uint [tile][g][b] (8 nibbles, one per row)
+//   8-bit  W: uint2 [tile][g][b][lane]     S: bfloat [tile][g/4][b][row8]   (symmetric)
+// A lane owns row r8 and column pair p; its 8 codes are columns g*32 + p*8 + {0..7}. Codes (2k, 2k+1) are exactly the two
+// elements this lane holds of the k-th 8x8 simdgroup matrix, so weights go from memory to matrix registers with one unpack.
+constant int IN_MODE [[function_constant(0)]];   // 0: half X   1: RMSNorm(residual) computed on load
+constant int OUT_MODE [[function_constant(1)]];  // see emit()
+constant int SPLIT [[function_constant(2)]];     // simdgroups sharing one tile (each takes a column range)
+enum { OUT_PLAIN, OUT_QKV, OUT_QKV_RAW, OUT_SWIGLU, OUT_RESID, OUT_HEAD };
+
+#define MM_ARGS device const uint* W [[buffer(0)]], device const bfloat* Sc [[buffer(1)]], device const uint* Z [[buffer(2)]], \
+    device const half* X [[buffer(3)]], device const float* SSin [[buffer(4)]], device const bfloat* Nw [[buffer(5)]], \
+    device half* Y [[buffer(6)]], device float* SSout [[buffer(7)]], device half* KC [[buffer(8)]], device half* VC [[buffer(9)]], \
+    device const float2* rope [[buffer(10)]], device const State& st [[buffer(11)]], constant MMP& p [[buffer(12)]]
+
+// Write one output row-vector's values for this lane's row in each of the tile's R blocks.
+// Returns the lane's contribution to the tile statistic (sum of squares, or max for the head).
+template <int R>
+static inline float emit(thread const float* y, uint m, uint tile, uint r8, device half* Y, device half* KC, device half* VC,
+                         device const float2* rope, uint pos, constant MMP& p) {
+    float stat = OUT_MODE == OUT_HEAD ? -INFINITY : 0;
+    if (OUT_MODE == OUT_PLAIN) {
+        UNROLL for (int b = 0; b < R; b++) Y[m * p.O + (tile * R + b) * 8 + r8] = half(y[b] * p.gain);
+    } else if (OUT_MODE == OUT_QKV || OUT_MODE == OUT_QKV_RAW) {
+        const uint H = tile / 4, t = tile % 4;               // tile = 1/4 of a head, blocks = (lo, hi) RoPE halves
+        UNROLL for (int j = 0; j < R / 2; j++) {
+            const uint i = (t * 2 + j) * 8 + r8; float a = y[2 * j], b = y[2 * j + 1];
+            if (OUT_MODE == OUT_QKV_RAW) { Y[m * p.O + H * 128 + i] = half(a); Y[m * p.O + H * 128 + 64 + i] = half(b); continue; }
+            if (H < 56) { const float2 cs = rope[(pos + m) * 64 + i]; const float a0 = a; a = a0 * cs.x - b * cs.y; b = b * cs.x + a0 * cs.y; }
+            device half* o = H < 48 ? Y + (m * 48 + H) * 128 : H < 56 ? KC + ((H - 48) * p.cap + pos + m) * 128 : VC + ((H - 56) * p.cap + pos + m) * 128;
+            o[i] = half(a); o[i + 64] = half(b);
+        }
+    } else if (OUT_MODE == OUT_SWIGLU) {
+        UNROLL for (int j = 0; j < R / 2; j++) { const float g = y[2 * j], u = y[2 * j + 1]; Y[m * (p.O / 2) + (tile * 2 + j) * 8 + r8] = half(g / (1 + exp(-g)) * u * p.gain); }
+    } else if (OUT_MODE == OUT_RESID) {                      // residual stream is stored scaled by H_SCALE to keep headroom in half
+        UNROLL for (int b = 0; b < R; b++) { device half& h = Y[m * p.O + (tile * R + b) * 8 + r8]; const half v = half(float(h) + p.gain * y[b]); h = v; stat += float(v) * float(v); }
+    } else {
+        UNROLL for (int b = 0; b < R; b++) { const half v = half(y[b]); Y[m * p.O + (tile * R + b) * 8 + r8] = v; stat = max(stat, float(v)); }
+    }
+    return stat;
+}
+
+template <int BITS, int R>
+kernel void qmv(MM_ARGS, threadgroup float* tgm [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]],
+                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r8 = frag_row(lane), c2 = frag_col(lane), tile = tg + p.tile0;
+    const uint G = p.I / 32, g0 = sg * G / SPLIT, g1 = (sg + 1) * G / SPLIT;
+    device const uint* w = W + ((ulong(tile) * G + g0) * R * 32 + lane) * (BITS == 8 ? 2 : 1);
+    device const half4* x = (device const half4*)(X + g0 * 32 + c2 * 4);
+    device const bfloat4* nw = (device const bfloat4*)(Nw + g0 * 32 + c2 * 4);
+    float f = 1;
+    if (IN_MODE == 1) { float s = 0; UNROLL for (int i = 0; i < SS_SLOTS / 32; i++) s += SSin[i * 32 + lane]; f = rsqrt(simd_sum(s) / p.I + NORM_EPS * H_SCALE * H_SCALE); }
+    const uint zs = 4 * r8;
+    device const bfloat* sp = BITS == 4 ? Sc + (ulong(tile) * G + g0) * R * 8 + r8 : Sc + ulong(tile) * (G / 4) * R * 8 + r8; device const uint* zp = Z + (ulong(tile) * G + g0) * R;
+    float acc[R]; UNROLL for (int b = 0; b < R; b++) acc[b] = 0;
+    for (uint g = g0; g < g1; g++) {
+        float4 xl = float4(x[0]), xh = float4(x[1]);
+        if (IN_MODE == 1) { xl *= float4(nw[0]); xh *= float4(nw[1]); }
+        if (BITS == 4) {
+            const float4 ev = float4(xl.xz, xh.xz), od = float4(xl.yw, xh.yw); const float sx = dot(ev + od, float4(1));
+            UNROLL for (int b = 0; b < R; b++) {
+                const uint q = w[b * 32];
+                const float d = dot(float4(as_type<uchar4>(q & 0x0f0f0f0fu)), ev) + dot(float4(as_type<uchar4>((q >> 4) & 0x0f0f0f0fu)), od);
+                acc[b] += float(sp[b * 8]) * (d - float((zp[b] >> zs) & 15) * sx);
+            }
+            sp += R * 8; zp += R;
+        } else {
+            device const bfloat* s = sp + g / 4 * R * 8;
+            UNROLL for (int b = 0; b < R; b++) acc[b] += float(s[b * 8]) * (dot(float4(as_type<char4>(w[b * 64])), xl) + dot(float4(as_type<char4>(w[b * 64 + 1])), xh));
+        }
+        w += R * 32 * (BITS == 8 ? 2 : 1); x += 8; nw += 8;
+    }
+    UNROLL for (int b = 0; b < R; b++) acc[b] = sum_cols(acc[b]) * f;
+    if (SPLIT > 1) {
+        if (c2 == 0) UNROLL for (int b = 0; b < R; b++) tgm[(sg * R + b) * 8 + r8] = acc[b];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0) return;
+        UNROLL for (int b = 0; b < R; b++) { acc[b] = 0; for (int j = 0; j < SPLIT; j++) acc[b] += tgm[(j * R + b) * 8 + r8]; }
+    }
+    float stat = OUT_MODE == OUT_HEAD ? -INFINITY : 0;
+    if (c2 == 0) stat = emit<R>(acc, 0, tile, r8, Y, KC, VC, rope, st.pos, p);
+    if (OUT_MODE == OUT_RESID) { stat = simd_sum(stat); if (lane == 0) SSout[tile] = stat; }
+    if (OUT_MODE == OUT_HEAD) { stat = simd_max(stat); if (lane == 0) SSout[tile] = stat; }
+}
+
+template <typename T, int BITS, int R, int TB>
+kernel void qmm(MM_ARGS, threadgroup float2* tgm [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    typedef vec<T, 2> T2; typedef vec<T, 4> T4;
+    const uint r8 = frag_row(lane), c2 = frag_col(lane), tile = tg.x + p.tile0, m0 = tg.y * 8 * TB;
+    const uint G = p.I / 32, g0 = sg * G / SPLIT, g1 = (sg + 1) * G / SPLIT;
+    device const uint* w = W + ((ulong(tile) * G + g0) * R * 32 + lane) * (BITS == 8 ? 2 : 1);
+    device const half4* x = (device const half4*)(X + (m0 + c2) * p.I + g0 * 32 + (r8 >> 1) * 8);
+    device const bfloat4* nw = (device const bfloat4*)(Nw + g0 * 32 + (r8 >> 1) * 8);
+    const uint xs = p.I / 4; const bool odd = r8 & 1; const uint zs = 4 * r8;
+    device const bfloat* sp = BITS == 4 ? Sc + (ulong(tile) * G + g0) * R * 8 + r8 : Sc + ulong(tile) * (G / 4) * R * 8 + r8; device const uint* zp = Z + (ulong(tile) * G + g0) * R;
+    float2 f[TB];
+    if (IN_MODE == 1) UNROLL for (int t = 0; t < TB; t++) {
+        device const float* ss = SSin + (m0 + t * 8 + c2) * SS_SLOTS + r8 * (SS_SLOTS / 8); float2 s = 0;
+        UNROLL for (int i = 0; i < SS_SLOTS / 8; i++) s += float2(ss[i], ss[SS_SLOTS + i]);
+        f[t] = rsqrt(sum_rows(s) / p.I + NORM_EPS * H_SCALE * H_SCALE);
+    }
+    float2 acc[R][TB]; UNROLL for (int b = 0; b < R; b++) UNROLL for (int t = 0; t < TB; t++) acc[b][t] = 0;
+    for (uint g = g0; g < g1; g++) {
+        mat8<T> XM[TB][4]; float2 sx[TB]; float4 n4;
+        if (IN_MODE == 1) { const bfloat4 a = nw[0], b = nw[1]; n4 = odd ? float4(a.y, a.w, b.y, b.w) : float4(a.x, a.z, b.x, b.z); }
+        UNROLL for (int t = 0; t < TB; t++) {
+            device const half4* xx = x + t * 8 * xs; const half4 a0 = xx[0], a1 = xx[1], b0 = xx[xs], b1 = xx[xs + 1];
+            T4 u, v;
+            if (BITS == 4) {  // frag k holds codes (2k, 2k+1) -> matrix row parity selects even/odd columns
+                u = T4(select(half4(a0.xz, a1.xz), half4(a0.yw, a1.yw), bool4(odd))); v = T4(select(half4(b0.xz, b1.xz), half4(b0.yw, b1.yw), bool4(odd)));
+            } else { u = T4(select(half4(a0.xz, a1.xz), half4(a0.yw, a1.yw), bool4(odd))); v = T4(select(half4(b0.xz, b1.xz), half4(b0.yw, b1.yw), bool4(odd))); }
+            if (IN_MODE == 1) { u = T4(float4(u) * (n4 * f[t].x)); v = T4(float4(v) * (n4 * f[t].y)); }
+            UNROLL for (int k = 0; k < 4; k++) XM[t][k] = frag<T>(T2(u[k], v[k]));
+            if (BITS == 4) sx[t] = sum_rows(float2(dot(float4(u), float4(1)), dot(float4(v), float4(1))));
+        }
+        UNROLL for (int b = 0; b < R; b++) {
+            mat8<T> WM[4]; float s, z = 0;
+            if (BITS == 4) {
+                const uint q = w[b * 32]; const T4 lo = T4(as_type<uchar4>(q & 0x0f0f0f0fu)), hi = T4(as_type<uchar4>((q >> 4) & 0x0f0f0f0fu));
+                UNROLL for (int k = 0; k < 4; k++) WM[k] = frag<T>(T2(lo[k], hi[k]));
+                s = float(sp[b * 8]); z = float((zp[b] >> zs) & 15);
+            } else {
+                const T4 lo = T4(as_type<char4>(w[b * 64])), hi = T4(as_type<char4>(w[b * 64 + 1]));
+                WM[0] = frag<T>(lo.xy); WM[1] = frag<T>(lo.zw); WM[2] = frag<T>(hi.xy); WM[3] = frag<T>(hi.zw);
+                s = float(sp[(g / 4 * R + b) * 8]);
+            }
+            UNROLL for (int t = 0; t < TB; t++) {
+                mat8<T> A = WM[0] * XM[t][0];
+                UNROLL for (int k = 1; k < 4; k++) simdgroup_multiply_accumulate(A, WM[k], XM[t][k], A);
+                if (BITS == 4) acc[b][t] += s * (float2(elems<T>(A)) - z * sx[t]); else acc[b][t] += s * float2(elems<T>(A));
+            }
+        }
+        w += R * 32 * (BITS == 8 ? 2 : 1); x += 8; nw += 8; if (BITS == 4) { sp += R * 8; zp += R; }
+    }
+    if (SPLIT > 1) {
+        UNROLL for (int t = 0; t < TB; t++) UNROLL for (int b = 0; b < R; b++) tgm[((sg * TB + t) * R + b) * 32 + lane] = acc[b][t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0) return;
+        UNROLL for (int t = 0; t < TB; t++) UNROLL for (int b = 0; b < R; b++) { float2 a = 0; for (int j = 0; j < SPLIT; j++) a += tgm[((j * TB + t) * R + b) * 32 + lane]; acc[b][t] = a; }
+    }
+    UNROLL for (int t = 0; t < TB; t++) {
+        float y0[R], y1[R]; UNROLL for (int b = 0; b < R; b++) { y0[b] = acc[b][t].x; y1[b] = acc[b][t].y; }
+        const uint m = m0 + t * 8 + c2;
+        float2 stat = float2(emit<R>(y0, m, tile, r8, Y, KC, VC, rope, st.pos, p), emit<R>(y1, m + 1, tile, r8, Y, KC, VC, rope, st.pos, p));
+        if (OUT_MODE == OUT_RESID) { stat = sum_rows(stat); if (r8 == 0) { SSout[m * SS_SLOTS + tile] = stat.x; SSout[(m + 1) * SS_SLOTS + tile] = stat.y; } }
+        if (OUT_MODE == OUT_HEAD) {
+            stat = max(stat, simd_shuffle_xor(stat, ushort(2))); stat = max(stat, simd_shuffle_xor(stat, ushort(4))); stat = max(stat, simd_shuffle_xor(stat, ushort(16)));
+            const uint nt = p.O / (8 * R); if (r8 == 0) { SSout[m * nt + tile] = stat.x; SSout[(m + 1) * nt + tile] = stat.y; }
+        }
+    }
+}
+#define MMT device const uint*, device const bfloat*, device const uint*, device const half*, device const float*, device const bfloat*, device half*, device float*, device half*, device half*, device const float2*, device const State&, constant MMP&
+#define QMV(B, R) template [[host_name("qmv_b" #B "_r" #R)]] kernel void qmv<B, R>(MMT, threadgroup float*, uint, uint, uint);
+#define QMM(T, B, R, TB) template [[host_name("qmm_" #T "_b" #B "_r" #R "_t" #TB)]] kernel void qmm<T, B, R, TB>(MMT, threadgroup float2*, uint2, uint, uint);
+QMV(4, 2) QMV(4, 4) QMV(8, 2) QMV(8, 4)
+#define QMMS(T, B) QMM(T, B, 2, 1) QMM(T, B, 4, 1) QMM(T, B, 2, 2) QMM(T, B, 4, 2) QMM(T, B, 2, 4) QMM(T, B, 4, 4)
+QMMS(half, 4) QMMS(float, 4) QMMS(float, 8) QMMS(half, 8)
+
+--- FILE: src/server.cpp ---
+#include "server.hpp"
+#include "chat.hpp"
+#include <arpa/inet.h>
+#include <csignal>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <netdb.h>
+#include <random>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <thread>
+#include <unistd.h>
+
+static const char* MODEL = "nanbeige4.3-3b";
+static constexpr size_t MAX_BODY = 64u << 20;
+struct HttpError { int code; std::string type, message; };
+struct Request { std::string method, path, body; std::unordered_map<std::string, std::string> headers; };
+
+static bool send_all(int fd, const std::string& s) {
+    for (size_t i = 0; i < s.size();) { const ssize_t n = send(fd, s.data() + i, s.size() - i, 0); if (n <= 0) return false; i += n; } return true;
+}
+static void respond(int fd, int code, const std::string& body) {
+    const char* text = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 411 ? "Length Required" : code == 413 ? "Content Too Large" : "Internal Server Error";
+    send_all(fd, "HTTP/1.1 " + std::to_string(code) + " " + text + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+}
+
+static bool read_request(int fd, Request& r) {
+    std::string in; char b[65536]; size_t end;
+    while ((end = in.find("\r\n\r\n")) == std::string::npos) { const ssize_t n = recv(fd, b, sizeof b, 0); if (n <= 0 || in.size() > 65536) return false; in.append(b, n); }
+    size_t p = in.find("\r\n"); const std::string line = in.substr(0, p); const size_t a = line.find(' '), c = line.find(' ', a + 1); if (a == std::string::npos || c == std::string::npos) return false;
+    r.method = line.substr(0, a); r.path = line.substr(a + 1, c - a - 1); r.path = r.path.substr(0, r.path.find('?'));
+    while (p < end) { const size_t s = p + 2; p = in.find("\r\n", s); const std::string h = in.substr(s, p - s); const size_t k = h.find(':'); if (k == std::string::npos) continue;
+        std::string name = h.substr(0, k); for (char& x : name) x = (char)tolower(x); const size_t v = h.find_first_not_of(' ', k + 1); r.headers[name] = v == std::string::npos ? "" : h.substr(v); }
+    r.body = in.substr(end + 4); if (r.headers.count("transfer-encoding")) throw HttpError{411, "invalid_request_error", "send a Content-Length instead of a chunked body"};
+    const auto cl = r.headers.find("content-length"); const size_t len = cl == r.headers.end() ? 0 : std::strtoull(cl->second.c_str(), nullptr, 10); if (len > MAX_BODY) throw HttpError{413, "invalid_request_error", "request body too large"};
+    if (const auto ex = r.headers.find("expect"); ex != r.headers.end() && r.body.size() < len) send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    while (r.body.size() < len) { const ssize_t n = recv(fd, b, std::min(sizeof b, len - r.body.size()), 0); if (n <= 0) return false; r.body.append(b, n); }
+    return true;
+}
+
+// A web page could otherwise use the server through the visitor's browser.
+static bool local_origin(const std::string& o) { for (const char* h : {"http://localhost", "http://127.0.0.1", "https://localhost"}) if (o.starts_with(h) && (o.size() == strlen(h) || o[strlen(h)] == ':')) return true; return false; }
+
+static std::string text_of(const json::Value& c) {   // a string, or a list of parts
+    if (c.kind == json::Value::Str) return c.s; std::string r;
+    for (auto& x : c.a) { if (x.kind == json::Value::Str) { r += x.s; continue; } auto* t = x.find("type"); const std::string k = t && t->kind == json::Value::Str ? t->s : "";
+        if (auto* s = x.find("text"); k == "text" && s) r += s->str(); else if (!k.empty()) r += "<reminder>You are unable to process this " + k.substr(0, k.find('_')) + " because you don't have multi-modal input ability. Try different methods.</reminder>"; }
+    return r;
+}
+
+static std::vector<Message> messages_of(const json::Value& list) {
+    std::vector<Message> out;
+    for (auto& v : list.arr()) {
+        Message m; m.role = v["role"].str(); if (auto* c = v.find("content")) m.content = text_of(*c); if (m.role == "developer") m.role = "system"; if (m.role == "function") m.role = "tool";
+        for (const char* k : {"reasoning_content", "reasoning"}) if (auto* c = v.find(k); c && c->kind == json::Value::Str && !m.reasoning) m.reasoning = c->s;
+        if (auto* calls = v.find("tool_calls")) for (auto& x : calls->arr()) {
+            const json::Value& f = x["function"]; ToolCall c{f["name"].str(), {}}; c.args.kind = json::Value::Obj;
+            if (auto* a = f.find("arguments")) { if (a->kind == json::Value::Obj) c.args = *a; else if (a->kind == json::Value::Str && a->s.find_first_not_of(" \n") != std::string::npos) c.args = json::parse(a->s); } m.calls.push_back(c);
+        }
+        if (m.role == "system" && !out.empty() && out[0].role == "system" && out.size() == 1) out[0].content += "\n\n" + m.content; else out.push_back(m);
+    }
+    if (out.empty()) throw std::runtime_error("messages is empty"); return out;
+}
+
+static void chat_completion(int fd, const Request& rq, Session& ses, Engine& eng, const Tokenizer& tok, const ServeOptions& opt, std::mutex& gpu) {
+    ChatOptions co; std::vector<Message> msgs; SampleP sp{0.6f, 0.95f, 20, std::random_device{}()}; size_t budget = ~(size_t)0; bool stream = false, usage = false; std::vector<std::string> stops; std::vector<uint32_t> ids;
+    try {
+        const json::Value q = json::parse(rq.body); auto num = [&](const char* k) { auto* v = q.find(k); return v && v->kind == json::Value::Num ? std::optional(v->n) : std::nullopt; };
+        auto flag = [](const json::Value& o, const char* k, bool d) { auto* v = o.find(k); return v && v->kind == json::Value::Bool ? v->n != 0 : d; }; auto word = [&](const char* k) { auto* v = q.find(k); return v && v->kind == json::Value::Str ? v->s : std::string(); };
+        msgs = messages_of(q["messages"]); if (auto* t = q.find("tools"); t && word("tool_choice") != "none") co.tools = t->arr();
+        // The model card advises temperature 1.0 and keeping earlier reasoning for tool use, 0.6 and dropping it for chat.
+        if (!co.tools.empty()) { sp.temp = 1.0f; co.preserve = true; } co.think = opt.think; const std::string effort = word("reasoning_effort"); if (!effort.empty()) co.think = effort != "none" && effort != "off";
+        if (auto* k = q.find("chat_template_kwargs")) { co.think = flag(*k, "enable_thinking", co.think); co.preserve = flag(*k, "preserve_thinking", co.preserve); }
+        if (auto v = num("temperature")) sp.temp = std::max(0.0, *v); if (auto v = num("top_p")) sp.top_p = *v; if (auto v = num("top_k")) sp.top_k = *v < 1 ? NCAND : std::min<double>(NCAND, *v); if (auto v = num("seed")) sp.seed = (uint32_t)(int64_t)*v;
+        for (const char* k : {"max_tokens", "max_completion_tokens"}) if (auto v = num(k); v && *v >= 1) budget = (size_t)*v;
+        stream = flag(q, "stream", false); if (auto* o = q.find("stream_options")) usage = flag(*o, "include_usage", false);
+        if (auto* s = q.find("stop")) { if (s->kind == json::Value::Str) stops = {s->s}; for (auto& x : s->a) stops.push_back(x.str()); } std::erase(stops, "");
+        ids = tok.encode(render_chat(msgs, co));
+    } catch (const std::exception& e) { throw HttpError{400, "invalid_request_error", e.what()}; }
+    if (!ses.fits(ids.size())) throw HttpError{400, "context_length_exceeded", "This model's maximum context length is " + std::to_string(eng.capacity() - BLOCK) + " tokens, but the prompt has " + std::to_string(ids.size()) + " tokens. Start the server with a larger --ctx or shorten the prompt."};
+
+    const std::unique_lock lock(gpu); const std::string id = "chatcmpl-" + std::to_string(std::random_device{}()), head = "{\"id\": \"" + id + "\", \"object\": \"chat.completion" + (stream ? ".chunk" : "") + "\", \"created\": " + std::to_string(time(nullptr)) + ", \"model\": \"" + MODEL + "\", ";
+    bool alive = true, stopped = false; size_t ncalls = 0; std::string reasoning, content, calls, held; size_t longest = 0; for (auto& s : stops) longest = std::max(longest, s.size());
+    auto event = [&](const std::string& delta, const std::string& finish = "null") { if (stream && alive) alive = send_all(fd, "data: " + head + "\"choices\": [{\"index\": 0, \"delta\": {" + delta + "}, \"finish_reason\": " + finish + "}]}\n\n"); };
+    auto say = [&](const std::string& t) { if (t.empty()) return; content += t; event("\"content\": " + json::quote(t)); };
+    auto release = [&](bool end) {   // look for stop strings, holding back as much text as the longest one could still need
+        size_t cut = std::string::npos; for (auto& s : stops) cut = std::min(cut, held.find(s)); if (cut != std::string::npos) { say(held.substr(0, cut)); held.clear(); stopped = true; return; }
+        size_t n = end || !longest ? held.size() : held.size() - std::min(held.size(), longest - 1); while (n && n < held.size() && ((unsigned char)held[n] & 0xC0) == 0x80) n--; say(held.substr(0, n)); held.erase(0, n); };
+    ChatParser parser(co);
+    parser.on_reasoning = [&](const std::string& t) { reasoning += t; event("\"reasoning_content\": " + json::quote(t)); };
+    parser.on_content = [&](const std::string& t) { if (!stopped) { held += t; release(false); } };
+    parser.on_call = [&](const ToolCall& c) { if (stopped) return; release(true);
+        const std::string call = "\"id\": \"call_" + id.substr(9) + "_" + std::to_string(ncalls) + "\", \"type\": \"function\", \"function\": {\"name\": " + json::quote(c.name) + ", \"arguments\": " + json::quote(json::dump(c.args)) + "}}";
+        event("\"tool_calls\": [{\"index\": " + std::to_string(ncalls) + ", " + call + "]"); calls += (ncalls++ ? ", {" : "{") + call; };
+
+    if (stream) { alive = send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"); event("\"role\": \"assistant\", \"content\": \"\""); }
+    std::string bytes; const auto st = ses.run(ids, opt.mode, sp, budget, [&](uint32_t t) { bytes += tok.decode(t); const size_t n = whole_utf8(bytes); if (n) { parser.feed(bytes.substr(0, n)); bytes.erase(0, n); } return alive && !stopped; });
+    parser.finish(); if (!stopped) release(true);
+
+    const std::string finish = ncalls ? "\"tool_calls\"" : st.length && !stopped ? "\"length\"" : "\"stop\""; const double rate = st.gen.seconds > 0 ? st.gen.tokens / st.gen.seconds : 0; char t[512];
+    snprintf(t, sizeof t, "\"usage\": {\"prompt_tokens\": %zu, \"completion_tokens\": %zu, \"total_tokens\": %zu, \"prompt_tokens_details\": {\"cached_tokens\": %zu}}, \"timings\": {\"prompt_n\": %zu, \"prompt_per_second\": %.1f, \"predicted_n\": %zu, \"predicted_per_second\": %.1f}}",
+             st.prompt, st.generated, st.prompt + st.generated, st.cached, st.prompt - st.cached, (st.prompt - st.cached) / st.prompt_seconds, st.generated, rate);
+    if (stream) { event("", finish); if (usage && alive) alive = send_all(fd, "data: " + head + "\"choices\": [], " + t + "\n\n"); if (alive) send_all(fd, "data: [DONE]\n\n"); }
+    else respond(fd, 200, head + "\"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": " + (content.empty() && ncalls ? "null" : json::quote(content)) + (reasoning.empty() ? "" : ", \"reasoning_content\": " + json::quote(reasoning)) + (ncalls ? ", \"tool_calls\": [" + calls + "]" : "") + "}, \"finish_reason\": " + finish + "}], " + t);
+    fprintf(stderr, "%zu prompt tokens (%zu cached) at %.0f tok/s, %zu new at %.0f tok/s%s%s\n", st.prompt, st.cached, (st.prompt - st.cached) / st.prompt_seconds, st.generated, rate, ncalls ? ", tool call" : "", alive ? "" : ", client left");
+}
+
+int serve(Engine& eng, const Tokenizer& tok, const ServeOptions& opt) {
+    signal(SIGPIPE, SIG_IGN); addrinfo hints{}, *ai = nullptr; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
+    if (const int e = getaddrinfo(opt.host.c_str(), std::to_string(opt.port).c_str(), &hints, &ai)) { fprintf(stderr, "error: %s: %s\n", opt.host.c_str(), gai_strerror(e)); return 1; }
+    const int s = socket(ai->ai_family, SOCK_STREAM, 0), on = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (bind(s, ai->ai_addr, ai->ai_addrlen) || listen(s, 64)) { fprintf(stderr, "error: cannot listen on %s:%u: %s\n", opt.host.c_str(), opt.port, strerror(errno)); return 1; } freeaddrinfo(ai);
+    const char* key = getenv("NANBEIGE_API_KEY"); const std::string auth = key && *key ? std::string("Bearer ") + key : ""; std::mutex gpu; Session ses(eng, tok);
+    fprintf(stderr, "listening on http://%s:%u/v1 (model %s, %u tokens of context)\n", opt.host.c_str(), opt.port, MODEL, eng.capacity());
+    if (auth.empty() && opt.host != "127.0.0.1" && opt.host != "localhost" && opt.host != "::1") fprintf(stderr, "warning: anyone who can reach this address can use the model; set NANBEIGE_API_KEY to require a key\n");
+    for (;;) {
+        const int fd = accept(s, nullptr, nullptr); if (fd < 0) { if (errno == EMFILE || errno == ENFILE) usleep(10000); continue; }
+        std::thread([&, fd] {
+            const timeval tv{30, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            try {
+                Request r; if (read_request(fd, r)) {
+                    const auto o = r.headers.find("origin"), a = r.headers.find("authorization");
+                    if (o != r.headers.end() && !local_origin(o->second)) throw HttpError{403, "invalid_request_error", "requests from web pages are not allowed"};
+                    if (r.path == "/health") respond(fd, 200, "{\"status\": \"ok\"}");
+                    else if (!auth.empty() && (a == r.headers.end() || a->second != auth)) throw HttpError{401, "invalid_request_error", "missing or wrong API key"};
+                    else if (r.path == "/v1/models" && r.method == "GET") respond(fd, 200, std::string("{\"object\": \"list\", \"data\": [{\"id\": \"") + MODEL + "\", \"object\": \"model\", \"created\": 0, \"owned_by\": \"nanbeige\", \"context_length\": " + std::to_string(eng.capacity()) + "}]}");
+                    else if (r.path == "/v1/chat/completions" && r.method == "POST") chat_completion(fd, r, ses, eng, tok, opt, gpu);
+                    else throw HttpError{404, "invalid_request_error", "no such endpoint: " + r.method + " " + r.path};
+                }
+            } catch (const HttpError& e) { respond(fd, e.code, "{\"error\": {\"message\": " + json::quote(e.message) + ", \"type\": " + json::quote(e.type) + ", \"code\": " + json::quote(e.type) + "}}");
+            } catch (const std::exception& e) { respond(fd, 500, "{\"error\": {\"message\": " + json::quote(e.what()) + ", \"type\": \"server_error\"}}"); fprintf(stderr, "error: %s\n", e.what()); }
+            close(fd);
+        }).detach();
+    }
+}

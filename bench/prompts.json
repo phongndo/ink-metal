@@ -1,0 +1,13 @@
+{
+ "code": "Write a Python class implementing an LRU cache with get and put in O(1), using a doubly linked list and a dict. Include type hints and a short usage example.",
+ "code-iso": "Write a Python function that parses an ISO 8601 duration string and returns seconds. Include tests.",
+ "code-sql": "Write a SQL query that finds the top three customers by revenue in each region, then explain it.",
+ "code-rust": "Refactor this into idiomatic Rust: for i in range(len(xs)):\n  if xs[i] % 2 == 0: total += xs[i] * xs[i]",
+ "math": "A train leaves city A at 60 km/h. Two hours later a second train leaves city A on the same track at 90 km/h. How long after the second train leaves does it catch the first, and how far from A are they? Show the steps.",
+ "math-pell": "Find all integer solutions of x^2 - 5y^2 = 4 with 0 < x < 100. Show your work.",
+ "math-prob": "What is the probability of drawing two aces from a shuffled deck without replacement? Explain step by step.",
+ "chat": "Explain why the sky is blue to a curious twelve year old, then suggest a simple home experiment that demonstrates it.",
+ "chat-ww1": "Summarise the causes of the First World War in four paragraphs.",
+ "chat-story": "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+ "chat-trip": "Give me a three day itinerary for Lisbon with food suggestions."
+}
